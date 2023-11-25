@@ -18,10 +18,7 @@ pub struct BertParser {
 
 impl BertParser {
     pub fn new(contents: Vec<u8>) -> BertParser {
-        BertParser {
-            contents: contents,
-            pos: 0,
-        }
+        BertParser { contents, pos: 0 }
     }
 
     // "Iterators"
