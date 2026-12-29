@@ -3,53 +3,101 @@ use crate::prelude::*;
 use num_bigint::{BigInt, ToBigInt};
 use num_traits::{One, Zero};
 
-use byteorder::{BigEndian, ReadBytesExt};
-
 use encoding::all::ISO_8859_1;
 use encoding::{DecoderTrap, Encoding};
 
-pub type ParserNext = fn(&mut BertParser) -> Option<Result<BertTerm>>;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
+
+pub type ParserNext<R = Cursor<Vec<u8>>> = fn(&mut BertParser<R>) -> Option<Result<BertTerm>>;
 
 #[derive(Debug)]
-pub struct BertParser {
-    contents: Vec<u8>,
+pub struct BertParser<R = Cursor<Vec<u8>>> {
+    reader: R,
     pos: usize,
 }
 
 impl BertParser {
     pub fn new(contents: Vec<u8>) -> BertParser {
-        BertParser { contents, pos: 0 }
+        BertParser {
+            reader: Cursor::new(contents),
+            pos: 0,
+        }
     }
 
+    /// Read terms on demand, buffering input from a file, pipe or other reader.
+    /// Only the current term needs to fit in memory.
+    pub fn from_reader<R: Read>(reader: R) -> BertParser<BufReader<R>> {
+        BertParser {
+            reader: BufReader::new(reader),
+            pos: 0,
+        }
+    }
+
+    // These helpers rely on having the entire input available.
+    pub fn eof(&self) -> bool {
+        self.pos >= self.reader.get_ref().len()
+    }
+
+    pub fn peek(&self) -> Result<u8> {
+        self.reader
+            .get_ref()
+            .get(self.pos)
+            .copied()
+            .ok_or(BertError::NotEnoughData {
+                offset: self.pos,
+                needed: 1,
+                available: 0,
+            })
+    }
+
+    pub fn can_read(&self, n: usize) -> bool {
+        n <= self.reader.get_ref().len() - self.pos
+    }
+
+    pub fn eat_slice(&mut self, len: usize) -> Result<&[u8]> {
+        if !self.can_read(len) {
+            return Err(BertError::NotEnoughData {
+                offset: self.pos,
+                needed: len,
+                available: self.reader.get_ref().len() - self.pos,
+            });
+        }
+        let start = self.pos;
+        self.reader.consume(len);
+        self.pos += len;
+        Ok(&self.reader.get_ref()[start..self.pos])
+    }
+}
+
+impl<R: BufRead> BertParser<R> {
     // "Iterators"
     pub fn bert1_next(&mut self) -> Option<Result<BertTerm>> {
-        if self.eof() {
-            return None;
-        }
-        let result = self.magic_number().and_then(|_| self.bert_term());
-        return Some(result);
+        let result = self
+            .peek_byte()
+            .transpose()?
+            .and_then(|_| self.magic_number())
+            .and_then(|_| self.bert_term());
+        Some(result)
     }
 
     pub fn bert2_next(&mut self) -> Option<Result<BertTerm>> {
-        if self.eof() {
-            return None;
-        }
         let result = self
-            .parse_varint()
+            .peek_byte()
+            .transpose()?
+            .and_then(|_| self.parse_varint())
             .and_then(|_| self.magic_number())
             .and_then(|_| self.bert_term());
-        return Some(result);
+        Some(result)
     }
 
     pub fn disk_log_next(&mut self) -> Option<Result<BertTerm>> {
-        if self.eof() {
-            return None;
-        }
         let result = self
-            .disk_log_magic()
+            .peek_byte()
+            .transpose()?
+            .and_then(|_| self.disk_log_magic())
             .and_then(|_| self.disk_log_opened_status())
             .and_then(|_| self.disk_log_term());
-        return Some(result);
+        Some(result)
     }
 
     // Parsers
@@ -176,12 +224,19 @@ impl BertParser {
     pub fn old_float(&mut self) -> Result<BertTerm> {
         let initial_pos = self.pos;
         let mut s = String::new();
-        while !self.eof() && self.peek()? != 0 {
-            s.push(self.eat_char()?);
-        }
-
-        while !self.eof() && self.peek()? == 0 {
-            let _ = self.eat_u8()?;
+        // FLOAT_EXT occupies 31 bytes, including its NUL padding. Do not
+        // wait for a byte from the next term to know when to stop.
+        let mut padding = false;
+        while self.pos - initial_pos < 31 {
+            match self.peek_byte()? {
+                None => break,
+                Some(0) => {
+                    padding = true;
+                    self.eat_u8()?;
+                }
+                Some(_) if padding => break,
+                Some(_) => s.push(self.eat_char()?),
+            }
         }
 
         s.parse::<f64>()
@@ -197,7 +252,7 @@ impl BertParser {
 
     pub fn atom(&mut self, len: usize) -> Result<BertTerm> {
         let initial_pos = self.pos;
-        let bytes: Vec<u8> = self.eat_slice(len)?.to_owned();
+        let bytes = self.eat_bytes(len)?;
         let is_ascii = bytes.iter().all(|byte| *byte < 128);
 
         // Optimization: ASCII atoms represent the overwhelming
@@ -220,7 +275,7 @@ impl BertParser {
 
     pub fn atom_utf8(&mut self, len: usize) -> Result<BertTerm> {
         let initial_pos = self.pos;
-        let buf: Vec<u8> = self.eat_slice(len)?.to_owned();
+        let buf = self.eat_bytes(len)?;
         String::from_utf8(buf)
             .map(|s| BertTerm::Atom(s))
             .map_err(|_| BertError::InvalidUTF8Atom(initial_pos))
@@ -236,13 +291,13 @@ impl BertParser {
 
     pub fn string(&mut self) -> Result<BertTerm> {
         let len = self.eat_u16_be()? as usize;
-        let bytes: Vec<u8> = self.eat_slice(len)?.to_owned();
+        let bytes = self.eat_bytes(len)?;
         Ok(BertTerm::String(bytes))
     }
 
     pub fn binary(&mut self) -> Result<BertTerm> {
         let len = self.eat_u32_be()? as usize;
-        let bytes: Vec<u8> = self.eat_slice(len)?.to_owned();
+        let bytes = self.eat_bytes(len)?;
         Ok(BertTerm::Binary(bytes))
     }
 
@@ -291,43 +346,59 @@ impl BertParser {
     }
 
     // Low-level parsing methods
-    pub fn eof(&self) -> bool {
-        self.pos >= self.contents.len()
-    }
-
-    pub fn peek(&self) -> Result<u8> {
-        if self.eof() {
-            return Err(BertError::NotEnoughData {
-                offset: self.pos,
-                needed: 1,
-                available: 0,
-            });
-        } else {
-            return Ok(self.contents[self.pos]);
+    fn peek_byte(&mut self) -> Result<Option<u8>> {
+        loop {
+            match self.reader.fill_buf() {
+                Ok(bytes) => return Ok(bytes.first().copied()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
-    pub fn can_read(&self, n: usize) -> bool {
-        (self.pos + n) <= self.contents.len()
+    fn eat_into(&mut self, len: usize, mut dest: impl Write) -> Result<()> {
+        let initial_pos = self.pos;
+        let mut remaining = len;
+        while remaining > 0 {
+            match self.reader.fill_buf() {
+                Ok([]) => {
+                    return Err(BertError::NotEnoughData {
+                        offset: initial_pos,
+                        needed: len,
+                        available: len - remaining,
+                    });
+                }
+                Ok(buf) => {
+                    let n = buf.len().min(remaining);
+                    dest.write_all(&buf[..n])?;
+                    self.reader.consume(n);
+                    self.pos += n;
+                    remaining -= n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
-    pub fn eat_slice(&mut self, len: usize) -> Result<&[u8]> {
-        if !self.can_read(len) {
-            return Err(BertError::NotEnoughData {
-                offset: self.pos,
-                needed: len,
-                available: self.contents.len() - self.pos,
-            });
-        }
-        let slice = &self.contents[self.pos..self.pos + len];
-        self.pos += len;
-        return Ok(slice);
+    fn eat_bytes(&mut self, len: usize) -> Result<Vec<u8>> {
+        // Grow the allocation as bytes arrive, rather than trusting the
+        // declared length of a possibly truncated binary.
+        let mut bytes = Vec::new();
+        self.eat_into(len, &mut bytes)?;
+        Ok(bytes)
     }
 
     pub fn eat_u8(&mut self) -> Result<u8> {
-        let b = self.peek()?;
+        let byte = self.peek_byte()?.ok_or(BertError::NotEnoughData {
+            offset: self.pos,
+            needed: 1,
+            available: 0,
+        })?;
+        self.reader.consume(1);
         self.pos += 1;
-        return Ok(b);
+        Ok(byte)
     }
 
     pub fn eat_char(&mut self) -> Result<char> {
@@ -336,27 +407,27 @@ impl BertParser {
     }
 
     pub fn eat_u16_be(&mut self) -> Result<u16> {
-        let mut bytes = self.eat_slice(2)?;
-        let n = bytes.read_u16::<BigEndian>()?;
-        return Ok(n);
+        let mut bytes = [0; 2];
+        self.eat_into(bytes.len(), &mut bytes[..])?;
+        Ok(u16::from_be_bytes(bytes))
     }
 
     pub fn eat_i32_be(&mut self) -> Result<i32> {
-        let mut bytes = self.eat_slice(4)?;
-        let n = bytes.read_i32::<BigEndian>()?;
-        return Ok(n);
+        let mut bytes = [0; 4];
+        self.eat_into(bytes.len(), &mut bytes[..])?;
+        Ok(i32::from_be_bytes(bytes))
     }
 
     pub fn eat_u32_be(&mut self) -> Result<u32> {
-        let mut bytes = self.eat_slice(4)?;
-        let n = bytes.read_u32::<BigEndian>()?;
-        return Ok(n);
+        let mut bytes = [0; 4];
+        self.eat_into(bytes.len(), &mut bytes[..])?;
+        Ok(u32::from_be_bytes(bytes))
     }
 
     pub fn eat_u64_be(&mut self) -> Result<u64> {
-        let mut bytes = self.eat_slice(8)?;
-        let n = bytes.read_u64::<BigEndian>()?;
-        return Ok(n);
+        let mut bytes = [0; 8];
+        self.eat_into(bytes.len(), &mut bytes[..])?;
+        Ok(u64::from_be_bytes(bytes))
     }
 
     // https://developers.google.com/protocol-buffers/docs/encoding#varints
@@ -366,7 +437,7 @@ impl BertParser {
         let mut i: u64 = 0;
         let mut val: u64 = 0;
 
-        while !self.eof() && i < MAX_LEN {
+        while i < MAX_LEN {
             let b = self.eat_u8()?;
             val = val | ((b as u64 & 0x7f) << (7 * i));
             if b & 0x80 == 0 {
