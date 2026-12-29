@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{self, BufWriter, ErrorKind, Read};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read};
 use std::path::Path;
 use std::process::exit;
 use std::time::{Duration, Instant};
@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use ppbert::parser::*;
 use ppbert::pp::*;
 use ppbert::prelude::*;
+
+type NextTerm = ParserNext<BufReader<Box<dyn Read>>>;
 
 const PROG_NAME: &str = env!("CARGO_BIN_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -98,7 +100,7 @@ fn main() {
         opts.files.push("-".to_string());
     }
 
-    let parser_choice: Option<ParserNext> = if opts.bert1 {
+    let parser_choice: Option<NextTerm> = if opts.bert1 {
         Some(BertParser::bert1_next)
     } else if opts.bert2 {
         Some(BertParser::bert2_next)
@@ -141,20 +143,7 @@ fn broken_pipe(err: &BertError) -> bool {
     }
 }
 
-fn read_bytes(filename: &str) -> Result<Vec<u8>> {
-    if filename == "-" {
-        let stdin = io::stdin();
-        let mut stdin = stdin.lock();
-        let mut buf: Vec<u8> = Vec::with_capacity(4096);
-        stdin.read_to_end(&mut buf)?;
-        return Ok(buf);
-    } else {
-        let buf = fs::read(filename)?;
-        return Ok(buf);
-    }
-}
-
-fn parser_from_ext(filename: &str) -> ParserNext {
+fn parser_from_ext(filename: &str) -> NextTerm {
     let ext: Option<&str> = Path::new(filename).extension().and_then(|x| x.to_str());
     match ext {
         Some("bert") | Some("bert1") => BertParser::bert1_next,
@@ -174,16 +163,17 @@ fn handle_file(
     filename: &str,
     parse_only: bool,
     verbose: bool,
-    parser_choice: Option<ParserNext>,
+    parser_choice: Option<NextTerm>,
     pp: &dyn PrettyPrinter,
 ) -> Result<()> {
-    // Read file or stdin into buffer
-    let now = Instant::now();
-    let bytes = read_bytes(filename)?;
-    let read_dur = now.elapsed();
-    let mut parser = BertParser::new(bytes);
+    let input: Box<dyn Read> = if filename == "-" {
+        Box::new(io::stdin())
+    } else {
+        Box::new(fs::File::open(filename)?)
+    };
+    let mut parser = BertParser::from_reader(input);
 
-    let parser_next: ParserNext = match parser_choice {
+    let parser_next: NextTerm = match parser_choice {
         Some(f) => f,
         None => parser_from_ext(filename),
     };
@@ -193,11 +183,12 @@ fn handle_file(
 
     loop {
         let now = Instant::now();
-        let term = match parser_next(&mut parser) {
+        let next = parser_next(&mut parser);
+        parse_dur += now.elapsed();
+        let term = match next {
             Some(term) => term?,
             None => break,
         };
-        parse_dur += now.elapsed();
         if !parse_only {
             let now = Instant::now();
             let stdout = BufWriter::new(io::stdout());
@@ -207,8 +198,10 @@ fn handle_file(
     }
 
     if verbose {
-        eprintln!("{}: {} read time: {:?}", PROG_NAME, filename, read_dur);
-        eprintln!("{}: {} parse time: {:?}", PROG_NAME, filename, parse_dur);
+        eprintln!(
+            "{}: {} read and parse time: {:?}",
+            PROG_NAME, filename, parse_dur
+        );
         if !parse_only {
             eprintln!("{}: {} print time: {:?}", PROG_NAME, filename, pp_dur);
         }

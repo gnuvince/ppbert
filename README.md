@@ -8,6 +8,10 @@ A command-line utility to pretty print structures encoded using
 Erlang's [External Term Format](http://erlang.org/doc/apps/erts/erl_ext_dist.html).
 The input is read from *stdin* or a file and written to *stdout*,
 making ppbert a good candidate for shell pipelines.
+ppbert reads a buffered stream and processes one term at a time.
+The current term must fit in memory, but the entire file need not.
+Rust callers can use `BertParser::from_reader` with any `std::io::Read`
+or keep using `BertParser::new` with a `Vec<u8>`.
 
 At the moment, ppbert supports the following subset of the External
 Term Format:
